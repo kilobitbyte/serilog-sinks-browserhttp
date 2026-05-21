@@ -16,20 +16,22 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading.Channels;
+using Serilog.Core;
 using Serilog.Debugging;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
 using Serilog.Formatting.Json;
-using Serilog.Sinks.PeriodicBatching;
 
 namespace Serilog.Sinks.BrowserHttp;
 
 /// <summary>
 /// Sends log events to an HTTP endpoint in batches using the CLEF format.
-/// Uses <see cref="IBatchedLogEventSink"/> (PeriodicBatching v4.x) which
-/// is fully async and WASM-safe — no <c>Monitor</c>, no <c>System.Threading.Timer</c>.
+/// Uses <see cref="Channel{T}"/> and <see cref="PeriodicTimer"/> for
+/// WASM-safe async batching — no PeriodicBatching dependency, no Monitor,
+/// no System.Threading.Timer.
 /// </summary>
-sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
+sealed class BrowserHttpSink : ILogEventSink, IDisposable
 {
     public const int DefaultBatchPostingLimit = 1000;
     public static readonly TimeSpan DefaultPeriod = TimeSpan.FromSeconds(2);
@@ -44,6 +46,11 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
     readonly bool _disposeHttpClient;
     readonly bool _enableCompression;
     readonly int _maxRetries;
+    readonly int _batchSizeLimit;
+
+    readonly Channel<LogEvent> _channel;
+    readonly CancellationTokenSource _cts = new();
+    readonly Task _batchLoop;
 
     DateTime _nextRequiredLevelCheckUtc = DateTime.UtcNow.Add(RequiredLevelCheckInterval);
     readonly ControlledLevelSwitch _controlledSwitch;
@@ -55,7 +62,10 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
         ControlledLevelSwitch controlledSwitch,
         bool disposeHttpClient,
         bool enableCompression = true,
-        int maxRetries = 2)
+        int maxRetries = 2,
+        int batchSizeLimit = DefaultBatchPostingLimit,
+        TimeSpan? period = null,
+        int queueSizeLimit = DefaultQueueSizeLimit)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(controlledSwitch);
@@ -68,9 +78,81 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
         _disposeHttpClient = disposeHttpClient;
         _enableCompression = enableCompression;
         _maxRetries = maxRetries;
+        _batchSizeLimit = batchSizeLimit;
+
+        _channel = Channel.CreateBounded<LogEvent>(new BoundedChannelOptions(queueSizeLimit)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false
+        });
+
+        _batchLoop = Task.Run(() => BatchLoopAsync(period ?? DefaultPeriod, _cts.Token));
     }
 
-    public async Task EmitBatchAsync(IEnumerable<LogEvent> events)
+    /// <summary>
+    /// Enqueues a log event for batched delivery.
+    /// </summary>
+    public void Emit(LogEvent logEvent)
+    {
+        _channel.Writer.TryWrite(logEvent);
+    }
+
+    async Task BatchLoopAsync(TimeSpan period, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(period);
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                await DrainAndSendAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Flush remaining events on shutdown
+        }
+
+        // Final flush
+        await DrainAndSendAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    async Task DrainAndSendAsync(CancellationToken ct)
+    {
+        try
+        {
+            var batch = new List<LogEvent>(_batchSizeLimit);
+
+            while (batch.Count < _batchSizeLimit && _channel.Reader.TryRead(out var evt))
+            {
+                batch.Add(evt);
+            }
+
+            if (batch.Count > 0)
+            {
+                await PostBatchAsync(batch, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // Empty batch — check level control
+                if (_controlledSwitch.IsActive &&
+                    _nextRequiredLevelCheckUtc < DateTime.UtcNow)
+                {
+                    await PostBatchAsync(batch, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            SelfLog.WriteLine("Exception in batch loop: {0}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Posts a batch of events to the server, visible for unit testing.
+    /// </summary>
+    internal async Task PostBatchAsync(IEnumerable<LogEvent> events, CancellationToken ct = default)
     {
         const int BaseDelayMs = 500;
 
@@ -85,17 +167,18 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
 
         for (var attempt = 0; attempt <= _maxRetries; attempt++)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 using var content = CreateContent(requestBody, _enableCompression);
-                using var result = await _httpClient.PostAsync(_endpointUrl, content).ConfigureAwait(false);
+                using var result = await _httpClient.PostAsync(_endpointUrl, content, ct).ConfigureAwait(false);
                 if (!result.IsSuccessStatusCode)
                 {
                     throw new HttpRequestException(
                         $"Received failed result {result.StatusCode} when posting events to the server.");
                 }
 
-                var returned = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var returned = await result.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 _controlledSwitch.Update(SerilogServerApi.ReadEventInputResult(returned));
                 return;
             }
@@ -105,21 +188,12 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
                 if (attempt < _maxRetries)
                 {
                     var delay = TimeSpan.FromMilliseconds(BaseDelayMs * Math.Pow(2, attempt));
-                    await Task.Delay(delay).ConfigureAwait(false);
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
                 }
             }
         }
 
-        throw new LoggingFailedException($"Failed after {_maxRetries + 1} attempts: {lastException?.Message}");
-    }
-
-    public async Task OnEmptyBatchAsync()
-    {
-        if (_controlledSwitch.IsActive &&
-            _nextRequiredLevelCheckUtc < DateTime.UtcNow)
-        {
-            await EmitBatchAsync(Array.Empty<LogEvent>());
-        }
+        SelfLog.WriteLine("Failed after {0} attempts: {1}", _maxRetries + 1, lastException?.Message);
     }
 
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(CompactJsonFormatter))]
@@ -198,6 +272,20 @@ sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
 
     public void Dispose()
     {
+        _cts.Cancel();
+        _channel.Writer.TryComplete();
+
+        try
+        {
+            _batchLoop.GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // Best-effort flush on dispose
+        }
+
+        _cts.Dispose();
+
         if (_disposeHttpClient)
             _httpClient.Dispose();
     }

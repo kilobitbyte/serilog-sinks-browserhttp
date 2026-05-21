@@ -11,7 +11,7 @@ namespace Serilog.Sinks.BrowserHttp.Tests;
 public class BrowserHttpSinkTests
 {
     [Fact]
-    public async Task EmitBatchAsync_EnableCompression_CompressesPayloadAndSetsHeaders()
+    public async Task PostBatchAsync_EnableCompression_CompressesPayloadAndSetsHeaders()
     {
         var handler = new StubHttpMessageHandler((request, _) =>
             new HttpResponseMessage(HttpStatusCode.OK)
@@ -22,7 +22,7 @@ public class BrowserHttpSinkTests
         using var httpClient = new HttpClient(handler);
         var sink = CreateSink(httpClient, enableCompression: true, maxRetries: 0);
 
-        await InvokeEmitBatchAsync(sink, CreateLogEvent());
+        await InvokePostBatchAsync(sink, CreateLogEvent());
 
         Assert.IsType<HttpRequestMessage>(handler.LastRequest);
         Assert.Equal("application/vnd.serilog.clef", handler.LastContentType);
@@ -39,7 +39,7 @@ public class BrowserHttpSinkTests
     }
 
     [Fact]
-    public async Task EmitBatchAsync_HttpRequestFails_RetriesUntilSuccess()
+    public async Task PostBatchAsync_HttpRequestFails_RetriesUntilSuccess()
     {
         var handler = new StubHttpMessageHandler((_, attempt) =>
         {
@@ -57,7 +57,7 @@ public class BrowserHttpSinkTests
         using var httpClient = new HttpClient(handler);
         var sink = CreateSink(httpClient, enableCompression: false, maxRetries: 1);
 
-        await InvokeEmitBatchAsync(sink, CreateLogEvent());
+        await InvokePostBatchAsync(sink, CreateLogEvent());
 
         Assert.Equal(2, handler.AttemptCount);
     }
@@ -94,6 +94,9 @@ public class BrowserHttpSinkTests
                 controlledSwitchType,
                 typeof(bool),
                 typeof(bool),
+                typeof(int),
+                typeof(int),
+                typeof(TimeSpan?),
                 typeof(int)
             ],
             modifiers: null);
@@ -108,14 +111,17 @@ public class BrowserHttpSinkTests
             controlledSwitch,
             false,
             enableCompression,
-            maxRetries
+            maxRetries,
+            1000,
+            TimeSpan.FromHours(1), // long period so batch loop doesn't fire during test
+            100_000
         ]);
     }
 
-    static Task InvokeEmitBatchAsync(object sink, LogEvent logEvent)
+    static Task InvokePostBatchAsync(object sink, LogEvent logEvent)
     {
-        var method = sink.GetType().GetMethod("EmitBatchAsync", BindingFlags.Instance | BindingFlags.Public)!;
-        return Assert.IsAssignableFrom<Task>(method.Invoke(sink, [new[] { logEvent }]));
+        var method = sink.GetType().GetMethod("PostBatchAsync", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        return Assert.IsAssignableFrom<Task>(method.Invoke(sink, [new[] { logEvent }, CancellationToken.None]));
     }
 
     static LogEvent CreateLogEvent()

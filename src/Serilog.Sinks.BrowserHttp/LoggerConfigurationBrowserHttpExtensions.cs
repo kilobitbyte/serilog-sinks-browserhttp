@@ -16,7 +16,6 @@ using Serilog.Configuration;
 using Serilog.Core;
 using Serilog.Events;
 using Serilog.Sinks.BrowserHttp;
-using Serilog.Sinks.PeriodicBatching;
 
 namespace Serilog;
 
@@ -66,7 +65,6 @@ public static class LoggerConfigurationBrowserHttpExtensions
         ArgumentNullException.ThrowIfNull(endpointUrl);
         ArgumentOutOfRangeException.ThrowIfNegative(queueSizeLimit);
 
-        var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
         var httpClient = messageHandler == null ? new HttpClient() : new HttpClient(messageHandler);
 
         if (defaultRequestHeaders != null)
@@ -77,23 +75,18 @@ public static class LoggerConfigurationBrowserHttpExtensions
             }
         }
 
-        var browserHttpSink = new BrowserHttpSink(
+        var sink = new BrowserHttpSink(
             httpClient,
             endpointUrl,
             eventBodyLimitBytes,
             new ControlledLevelSwitch(controlLevelSwitch),
             disposeHttpClient: true,
             enableCompression: enableCompression,
-            maxRetries: maxRetries);
+            maxRetries: maxRetries,
+            batchSizeLimit: batchPostingLimit,
+            period: period,
+            queueSizeLimit: queueSizeLimit);
 
-        var batchingOptions = new PeriodicBatchingSinkOptions
-        {
-            BatchSizeLimit = batchPostingLimit,
-            Period = defaultedPeriod,
-            QueueLimit = queueSizeLimit
-        };
-
-        var sink = new PeriodicBatchingSink(browserHttpSink, batchingOptions);
         return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
     }
 
@@ -133,25 +126,18 @@ public static class LoggerConfigurationBrowserHttpExtensions
         ArgumentNullException.ThrowIfNull(endpointUrl);
         ArgumentOutOfRangeException.ThrowIfNegative(queueSizeLimit);
 
-        var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
-
-        var browserHttpSink = new BrowserHttpSink(
+        var sink = new BrowserHttpSink(
             httpClient,
             endpointUrl,
             eventBodyLimitBytes,
             new ControlledLevelSwitch(controlLevelSwitch),
             disposeHttpClient: false,
             enableCompression: enableCompression,
-            maxRetries: maxRetries);
+            maxRetries: maxRetries,
+            batchSizeLimit: batchPostingLimit,
+            period: period,
+            queueSizeLimit: queueSizeLimit);
 
-        var batchingOptions = new PeriodicBatchingSinkOptions
-        {
-            BatchSizeLimit = batchPostingLimit,
-            Period = defaultedPeriod,
-            QueueLimit = queueSizeLimit
-        };
-
-        var sink = new PeriodicBatchingSink(browserHttpSink, batchingOptions);
         return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
     }
 }
