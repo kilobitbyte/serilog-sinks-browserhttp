@@ -58,7 +58,9 @@ public static class LoggerConfigurationBrowserHttpExtensions
         LoggingLevelSwitch? controlLevelSwitch = null,
         int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit,
         HttpMessageHandler? messageHandler = null,
-        IDictionary<string, string>? defaultRequestHeaders = null)
+        IDictionary<string, string>? defaultRequestHeaders = null,
+        bool enableCompression = true,
+        int maxRetries = 2)
     {
         ArgumentNullException.ThrowIfNull(loggerSinkConfiguration);
         ArgumentNullException.ThrowIfNull(endpointUrl);
@@ -80,7 +82,9 @@ public static class LoggerConfigurationBrowserHttpExtensions
             endpointUrl,
             eventBodyLimitBytes,
             new ControlledLevelSwitch(controlLevelSwitch),
-            disposeHttpClient: true);
+            disposeHttpClient: true,
+            enableCompression: enableCompression,
+            maxRetries: maxRetries);
 
         var batchingOptions = new PeriodicBatchingSinkOptions
         {
@@ -121,7 +125,9 @@ public static class LoggerConfigurationBrowserHttpExtensions
         TimeSpan? period = null,
         long? eventBodyLimitBytes = 256 * 1024,
         LoggingLevelSwitch? controlLevelSwitch = null,
-        int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit)
+        int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit,
+        bool enableCompression = true,
+        int maxRetries = 2)
     {
         ArgumentNullException.ThrowIfNull(loggerSinkConfiguration);
         ArgumentNullException.ThrowIfNull(endpointUrl);
@@ -134,7 +140,9 @@ public static class LoggerConfigurationBrowserHttpExtensions
             endpointUrl,
             eventBodyLimitBytes,
             new ControlledLevelSwitch(controlLevelSwitch),
-            disposeHttpClient: false);
+            disposeHttpClient: false,
+            enableCompression: enableCompression,
+            maxRetries: maxRetries);
 
         var batchingOptions = new PeriodicBatchingSinkOptions
         {

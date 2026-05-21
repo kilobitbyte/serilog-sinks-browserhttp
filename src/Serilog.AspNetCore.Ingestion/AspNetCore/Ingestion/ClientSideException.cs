@@ -3,8 +3,6 @@ namespace Serilog.AspNetCore.Ingestion;
 /// <summary>
 /// Wraps a client-side exception text so that structured exception properties
 /// (Message, StackTrace) are properly populated for server-side enrichers.
-/// <see cref="Serilog.Formatting.Compact.Reader"/> deserializes exceptions as
-/// <c>TextException</c> whose <c>Message</c> returns a fixed placeholder string.
 /// This class parses the original text to expose meaningful properties.
 /// </summary>
 class ClientSideException : Exception
