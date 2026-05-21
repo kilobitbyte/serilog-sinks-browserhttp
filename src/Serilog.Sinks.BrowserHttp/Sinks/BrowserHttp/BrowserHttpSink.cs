@@ -12,154 +12,128 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using Serilog.Core;
+using System.Text;
 using Serilog.Debugging;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
 using Serilog.Formatting.Json;
 using Serilog.Sinks.PeriodicBatching;
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
-using System.Text;
-using System.Threading.Tasks;
 
-namespace Serilog.Sinks.BrowserHttp
+namespace Serilog.Sinks.BrowserHttp;
+
+/// <summary>
+/// Sends log events to an HTTP endpoint in batches using the CLEF format.
+/// Uses <see cref="IBatchedLogEventSink"/> (PeriodicBatching v4.x) which
+/// is fully async and WASM-safe — no <c>Monitor</c>, no <c>System.Threading.Timer</c>.
+/// </summary>
+sealed class BrowserHttpSink : IBatchedLogEventSink, IDisposable
 {
-    class BrowserHttpSink : PeriodicBatchingSink
+    public const int DefaultBatchPostingLimit = 1000;
+    public static readonly TimeSpan DefaultPeriod = TimeSpan.FromSeconds(2);
+    public const int DefaultQueueSizeLimit = 100_000;
+
+    static readonly TimeSpan RequiredLevelCheckInterval = TimeSpan.FromMinutes(2);
+    static readonly JsonValueFormatter JsonValueFormatter = new();
+
+    readonly string _endpointUrl;
+    readonly long? _eventBodyLimitBytes;
+    readonly HttpClient _httpClient;
+    readonly bool _disposeHttpClient;
+
+    DateTime _nextRequiredLevelCheckUtc = DateTime.UtcNow.Add(RequiredLevelCheckInterval);
+    readonly ControlledLevelSwitch _controlledSwitch;
+
+    public BrowserHttpSink(
+        HttpClient httpClient,
+        string endpointUrl,
+        long? eventBodyLimitBytes,
+        ControlledLevelSwitch controlledSwitch,
+        bool disposeHttpClient)
     {
-        public const int DefaultBatchPostingLimit = 1000;
-        public static readonly TimeSpan DefaultPeriod = TimeSpan.FromSeconds(2);
-        public const int DefaultQueueSizeLimit = 100000;
+        _endpointUrl = endpointUrl ?? throw new ArgumentNullException(nameof(endpointUrl));
+        _eventBodyLimitBytes = eventBodyLimitBytes;
+        _controlledSwitch = controlledSwitch;
+        _httpClient = httpClient;
+        _disposeHttpClient = disposeHttpClient;
+    }
 
-        static readonly TimeSpan RequiredLevelCheckInterval = TimeSpan.FromMinutes(2);
-        static readonly JsonValueFormatter JsonValueFormatter = new JsonValueFormatter();
+    public async Task EmitBatchAsync(IEnumerable<LogEvent> events)
+    {
+        _nextRequiredLevelCheckUtc = DateTime.UtcNow.Add(RequiredLevelCheckInterval);
 
-        readonly string _endpointUrl;
-        readonly long? _eventBodyLimitBytes;
-        readonly HttpClient _httpClient;
-        readonly bool _disposeHttpClient;
+        var payload = FormatCompactPayload(events, _eventBodyLimitBytes);
+        var content = new StringContent(payload, Encoding.UTF8, SerilogServerApi.CompactLogEventFormatMimeType);
 
-        DateTime _nextRequiredLevelCheckUtc = DateTime.UtcNow.Add(RequiredLevelCheckInterval);
-        readonly ControlledLevelSwitch _controlledSwitch;
+        var result = await _httpClient.PostAsync(_endpointUrl, content).ConfigureAwait(false);
+        if (!result.IsSuccessStatusCode)
+            throw new LoggingFailedException(
+                $"Received failed result {result.StatusCode} when posting events to the server.");
 
-        public BrowserHttpSink(
-            HttpClient httpClient,
-            string endpointUrl,
-            int batchPostingLimit,
-            TimeSpan period,
-            long? eventBodyLimitBytes,
-            LoggingLevelSwitch levelControlSwitch,
-            int queueSizeLimit,
-            bool disposeHttpClient,
-            IDictionary<string, string> defaultRequestHeaders = null)
-        : base(batchPostingLimit, period, queueSizeLimit)
+        var returned = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
+        _controlledSwitch.Update(SerilogServerApi.ReadEventInputResult(returned));
+    }
+
+    public async Task OnEmptyBatchAsync()
+    {
+        if (_controlledSwitch.IsActive &&
+            _nextRequiredLevelCheckUtc < DateTime.UtcNow)
         {
-            _endpointUrl = endpointUrl ?? throw new ArgumentNullException(nameof(endpointUrl));
-            _eventBodyLimitBytes = eventBodyLimitBytes;
-            _controlledSwitch = new ControlledLevelSwitch(levelControlSwitch);
-            _httpClient = httpClient;
-            _disposeHttpClient = disposeHttpClient;
+            await EmitBatchAsync(Array.Empty<LogEvent>());
+        }
+    }
 
-            if (defaultRequestHeaders != null)
+    static string FormatCompactPayload(IEnumerable<LogEvent> events, long? eventBodyLimitBytes)
+    {
+        var payload = new StringWriter();
+
+        foreach (var logEvent in events)
+        {
+            var buffer = new StringWriter();
+
+            try
             {
-                foreach (var header in defaultRequestHeaders)
-                {
-                    _httpClient.DefaultRequestHeaders.Add(header.Key, header.Value);
-                }
+                CompactJsonFormatter.FormatEvent(logEvent, buffer, JsonValueFormatter);
+            }
+            catch (Exception ex)
+            {
+                LogNonFormattableEvent(logEvent, ex);
+                continue;
+            }
+
+            var json = buffer.ToString();
+            if (CheckEventBodySize(json, eventBodyLimitBytes))
+            {
+                payload.WriteLine(json);
             }
         }
 
-        protected override void Dispose(bool disposing)
-        {
-            base.Dispose(disposing);
+        return payload.ToString();
+    }
 
-            if (disposing && _disposeHttpClient)
-                _httpClient.Dispose();
-        }
-
-        // The sink must emit at least one event on startup, and the server be
-        // configured to set a specific level, before background level checks will be performed.
-        protected override async Task OnEmptyBatchAsync()
-        {
-            if (_controlledSwitch.IsActive &&
-                _nextRequiredLevelCheckUtc < DateTime.UtcNow)
-            {
-                await EmitBatchAsync(Enumerable.Empty<LogEvent>());
-            }
-        }
-
-        protected override async Task EmitBatchAsync(IEnumerable<LogEvent> events)
-        {
-            _nextRequiredLevelCheckUtc = DateTime.UtcNow.Add(RequiredLevelCheckInterval);
-
-            var payload = FormatCompactPayload(events, _eventBodyLimitBytes);
-
-            var content = new StringContent(payload, Encoding.UTF8, SerilogServerApi.CompactLogEventFormatMimeType);
-
-            var result = await _httpClient.PostAsync(_endpointUrl, content).ConfigureAwait(false);
-            if (!result.IsSuccessStatusCode)
-                throw new LoggingFailedException(
-                    $"Received failed result {result.StatusCode} when posting events to the server.");
-
-            var returned = await result.Content.ReadAsStringAsync();
-            _controlledSwitch.Update(SerilogServerApi.ReadEventInputResult(returned));
-        }
-
-        static string FormatCompactPayload(IEnumerable<LogEvent> events, long? eventBodyLimitBytes)
-        {
-            var payload = new StringWriter();
-
-            foreach (var logEvent in events)
-            {
-                var buffer = new StringWriter();
-
-                try
-                {
-                    CompactJsonFormatter.FormatEvent(logEvent, buffer, JsonValueFormatter);
-                }
-                catch (Exception ex)
-                {
-                    LogNonFormattableEvent(logEvent, ex);
-                    continue;
-                }
-
-                var json = buffer.ToString();
-                if (CheckEventBodySize(json, eventBodyLimitBytes))
-                {
-                    payload.WriteLine(json);
-                }
-            }
-
-            return payload.ToString();
-        }
-
-        protected override bool CanInclude(LogEvent evt)
-        {
-            return _controlledSwitch.IsIncluded(evt);
-        }
-
-        static bool CheckEventBodySize(string json, long? eventBodyLimitBytes)
-        {
-            if (eventBodyLimitBytes.HasValue &&
-                Encoding.UTF8.GetByteCount(json) > eventBodyLimitBytes.Value)
-            {
-                SelfLog.WriteLine(
-                    "Event JSON representation exceeds the byte size limit of {0} set for this sink and will be dropped; data: {1}",
-                    eventBodyLimitBytes, json);
-                return false;
-            }
-
-            return true;
-        }
-
-        static void LogNonFormattableEvent(LogEvent logEvent, Exception ex)
+    static bool CheckEventBodySize(string json, long? eventBodyLimitBytes)
+    {
+        if (eventBodyLimitBytes.HasValue &&
+            Encoding.UTF8.GetByteCount(json) > eventBodyLimitBytes.Value)
         {
             SelfLog.WriteLine(
-                "Event at {0} with message template {1} could not be formatted into JSON for the server and will be dropped: {2}",
-                logEvent.Timestamp.ToString("o"), logEvent.MessageTemplate.Text, ex);
+                "Event JSON representation exceeds the byte size limit of {0} set for this sink and will be dropped; data: {1}",
+                eventBodyLimitBytes, json);
+            return false;
         }
+
+        return true;
+    }
+
+    static void LogNonFormattableEvent(LogEvent logEvent, Exception ex)
+    {
+        SelfLog.WriteLine(
+            "Event at {0} with message template {1} could not be formatted into JSON for the server and will be dropped: {2}",
+            logEvent.Timestamp.ToString("o"), logEvent.MessageTemplate.Text, ex);
+    }
+
+    public void Dispose()
+    {
+        if (_disposeHttpClient)
+            _httpClient.Dispose();
     }
 }

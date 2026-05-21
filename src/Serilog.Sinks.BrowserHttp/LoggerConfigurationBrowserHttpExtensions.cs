@@ -1,4 +1,4 @@
-﻿// Copyright 2016-2018 Serilog Contributors
+// Copyright 2016-2018 Serilog Contributors
 // 
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,131 +16,134 @@ using Serilog.Configuration;
 using Serilog.Core;
 using Serilog.Events;
 using Serilog.Sinks.BrowserHttp;
-using System;
-using System.Collections.Generic;
-using System.Net.Http;
+using Serilog.Sinks.PeriodicBatching;
 
-namespace Serilog
+namespace Serilog;
+
+/// <summary>
+/// Extends Serilog configuration to write events via HTTP.
+/// </summary>
+public static class LoggerConfigurationBrowserHttpExtensions
 {
+    const string DefaultOriginEndpointUrl = "ingest";
+
     /// <summary>
-    /// Extends Serilog configuration to write events via HTTP.
+    /// Adds a sink that writes log events to an HTTP server.
     /// </summary>
-    public static class LoggerConfigurationBrowserHttpExtensions
+    /// <param name="loggerSinkConfiguration">The logger configuration.</param>
+    /// <param name="endpointUrl">The URL of the server logging endpoint.</param>
+    /// <param name="restrictedToMinimumLevel">The minimum log event level required 
+    /// in order to write an event to the sink.</param>
+    /// <param name="batchPostingLimit">The maximum number of events to post in a single batch.</param>
+    /// <param name="period">The time to wait between checking for event batches.</param>
+    /// <param name="eventBodyLimitBytes">The maximum size, in bytes, that the JSON representation of
+    /// an event may take before it is dropped rather than being sent to the server. Specify null for no limit.
+    /// The default is 265 KB.</param>
+    /// <param name="controlLevelSwitch">If provided, the switch will be updated based on the server''s level setting
+    /// for the corresponding API key. Passing the same key to MinimumLevel.ControlledBy() will make the whole pipeline
+    /// dynamically controlled. Do not specify <paramref name="restrictedToMinimumLevel"/> with this setting.</param>
+    /// <param name="messageHandler">Used to construct the HttpClient that will send the log messages to the ingestion endpoint.</param>
+    /// <param name="queueSizeLimit">The maximum number of events that will be held in-memory while waiting to ship them to
+    /// the server. Beyond this limit, events will be dropped. The default is 100,000.</param>
+    /// <param name="defaultRequestHeaders">Custom HTTP headers to include with every request.</param>
+    /// <returns>Logger configuration, allowing configuration to continue.</returns>
+    /// <exception cref="ArgumentNullException">A required parameter is null.</exception>
+    public static LoggerConfiguration BrowserHttp(
+        this LoggerSinkConfiguration loggerSinkConfiguration,
+        string endpointUrl = DefaultOriginEndpointUrl,
+        LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
+        int batchPostingLimit = BrowserHttpSink.DefaultBatchPostingLimit,
+        TimeSpan? period = null,
+        long? eventBodyLimitBytes = 256 * 1024,
+        LoggingLevelSwitch? controlLevelSwitch = null,
+        int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit,
+        HttpMessageHandler? messageHandler = null,
+        IDictionary<string, string>? defaultRequestHeaders = null)
     {
-        const string DefaultOriginEndpointUrl = "ingest";
+        ArgumentNullException.ThrowIfNull(loggerSinkConfiguration);
+        ArgumentNullException.ThrowIfNull(endpointUrl);
+        ArgumentOutOfRangeException.ThrowIfNegative(queueSizeLimit);
 
-        /// <summary>
-        /// Adds a sink that writes log events to an HTTP server.
-        /// </summary>
-        /// <param name="loggerSinkConfiguration">The logger configuration.</param>
-        /// <param name="endpointUrl">The URL of the server logging endpoint.</param>
-        /// <param name="restrictedToMinimumLevel">The minimum log event level required 
-        /// in order to write an event to the sink.</param>
-        /// <param name="batchPostingLimit">The maximum number of events to post in a single batch.</param>
-        /// <param name="period">The time to wait between checking for event batches.</param>
-        /// <param name="eventBodyLimitBytes">The maximum size, in bytes, that the JSON representation of
-        /// an event may take before it is dropped rather than being sent to the server. Specify null for no limit.
-        /// The default is 265 KB.</param>
-        /// <param name="controlLevelSwitch">If provided, the switch will be updated based on the server's level setting
-        /// for the corresponding API key. Passing the same key to MinimumLevel.ControlledBy() will make the whole pipeline
-        /// dynamically controlled. Do not specify <paramref name="restrictedToMinimumLevel"/> with this setting.</param>
-        /// <param name="messageHandler">Used to construct the HttpClient that will send the log messages to the ingestion endpoint.</param>
-        /// <param name="queueSizeLimit">The maximum number of events that will be held in-memory while waiting to ship them to
-        /// the server. Beyond this limit, events will be dropped. The default is 100,000. Has no effect on
-        /// durable log shipping.</param>
-        /// <returns>Logger configuration, allowing configuration to continue.</returns>
-        /// <exception cref="ArgumentNullException">A required parameter is null.</exception>
-        public static LoggerConfiguration BrowserHttp(
-            this LoggerSinkConfiguration loggerSinkConfiguration,
-            string endpointUrl = DefaultOriginEndpointUrl,
-            LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
-            int batchPostingLimit = BrowserHttpSink.DefaultBatchPostingLimit,
-            TimeSpan? period = null,
-            long? eventBodyLimitBytes = 256 * 1024,
-            LoggingLevelSwitch controlLevelSwitch = null,
-            int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit,
-            HttpMessageHandler messageHandler = null,
-            IDictionary<string, string> defaultRequestHeaders = null)
+        var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
+        var httpClient = messageHandler == null ? new HttpClient() : new HttpClient(messageHandler);
+
+        if (defaultRequestHeaders != null)
         {
-            VerifyParameters(loggerSinkConfiguration, endpointUrl, queueSizeLimit);
-
-            var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
-            var httpClient = messageHandler == null ? new HttpClient() : new HttpClient(messageHandler);
-
-            var sink = new BrowserHttpSink(
-                httpClient,
-                endpointUrl,
-                batchPostingLimit,
-                defaultedPeriod,
-                eventBodyLimitBytes,
-                controlLevelSwitch,
-                queueSizeLimit,
-                true,
-                defaultRequestHeaders);
-
-            return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
+            foreach (var header in defaultRequestHeaders)
+            {
+                httpClient.DefaultRequestHeaders.Add(header.Key, header.Value);
+            }
         }
 
-        /// <summary>
-        /// Adds a sink that writes log events to an HTTP server.
-        /// </summary>
-        /// <param name="loggerSinkConfiguration">The logger configuration.</param>
-        /// <param name="endpointUrl">The URL of the server logging endpoint.</param>
-        /// <param name="restrictedToMinimumLevel">The minimum log event level required 
-        /// in order to write an event to the sink.</param>
-        /// <param name="batchPostingLimit">The maximum number of events to post in a single batch.</param>
-        /// <param name="period">The time to wait between checking for event batches.</param>
-        /// <param name="eventBodyLimitBytes">The maximum size, in bytes, that the JSON representation of
-        /// an event may take before it is dropped rather than being sent to the server. Specify null for no limit.
-        /// The default is 265 KB.</param>
-        /// <param name="controlLevelSwitch">If provided, the switch will be updated based on the server's level setting
-        /// for the corresponding API key. Passing the same key to MinimumLevel.ControlledBy() will make the whole pipeline
-        /// dynamically controlled. Do not specify <paramref name="restrictedToMinimumLevel"/> with this setting.</param>
-        /// <param name="httpClient">The HttpClient that will send the log messages to the ingestion endpoint.</param>
-        /// <param name="queueSizeLimit">The maximum number of events that will be held in-memory while waiting to ship them to
-        /// the server. Beyond this limit, events will be dropped. The default is 100,000. Has no effect on
-        /// durable log shipping.</param>
-        /// <returns>Logger configuration, allowing configuration to continue.</returns>
-        /// <exception cref="ArgumentNullException">A required parameter is null.</exception>
-        public static LoggerConfiguration BrowserHttp(
-            this LoggerSinkConfiguration loggerSinkConfiguration,
-            HttpClient httpClient,
-            string endpointUrl = DefaultOriginEndpointUrl,
-            LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
-            int batchPostingLimit = BrowserHttpSink.DefaultBatchPostingLimit,
-            TimeSpan? period = null,
-            long? eventBodyLimitBytes = 256 * 1024,
-            LoggingLevelSwitch controlLevelSwitch = null,
-            int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit)
+        var browserHttpSink = new BrowserHttpSink(
+            httpClient,
+            endpointUrl,
+            eventBodyLimitBytes,
+            new ControlledLevelSwitch(controlLevelSwitch),
+            disposeHttpClient: true);
+
+        var batchingOptions = new PeriodicBatchingSinkOptions
         {
-            VerifyParameters(loggerSinkConfiguration, endpointUrl, queueSizeLimit);
+            BatchSizeLimit = batchPostingLimit,
+            Period = defaultedPeriod,
+            QueueLimit = queueSizeLimit
+        };
 
-            var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
+        var sink = new PeriodicBatchingSink(browserHttpSink, batchingOptions);
+        return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
+    }
 
-            var sink = new BrowserHttpSink(
-                httpClient,
-                endpointUrl,
-                batchPostingLimit,
-                defaultedPeriod,
-                eventBodyLimitBytes,
-                controlLevelSwitch,
-                queueSizeLimit,
-                false);
+    /// <summary>
+    /// Adds a sink that writes log events to an HTTP server using the provided <see cref="HttpClient"/>.
+    /// </summary>
+    /// <param name="loggerSinkConfiguration">The logger configuration.</param>
+    /// <param name="httpClient">The HttpClient that will send the log messages to the ingestion endpoint.</param>
+    /// <param name="endpointUrl">The URL of the server logging endpoint.</param>
+    /// <param name="restrictedToMinimumLevel">The minimum log event level required 
+    /// in order to write an event to the sink.</param>
+    /// <param name="batchPostingLimit">The maximum number of events to post in a single batch.</param>
+    /// <param name="period">The time to wait between checking for event batches.</param>
+    /// <param name="eventBodyLimitBytes">The maximum size, in bytes, that the JSON representation of
+    /// an event may take before it is dropped rather than being sent to the server. Specify null for no limit.
+    /// The default is 265 KB.</param>
+    /// <param name="controlLevelSwitch">If provided, the switch will be updated based on the server''s level setting
+    /// for the corresponding API key.</param>
+    /// <param name="queueSizeLimit">The maximum number of events that will be held in-memory while waiting to ship them to
+    /// the server. Beyond this limit, events will be dropped. The default is 100,000.</param>
+    /// <returns>Logger configuration, allowing configuration to continue.</returns>
+    /// <exception cref="ArgumentNullException">A required parameter is null.</exception>
+    public static LoggerConfiguration BrowserHttp(
+        this LoggerSinkConfiguration loggerSinkConfiguration,
+        HttpClient httpClient,
+        string endpointUrl = DefaultOriginEndpointUrl,
+        LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
+        int batchPostingLimit = BrowserHttpSink.DefaultBatchPostingLimit,
+        TimeSpan? period = null,
+        long? eventBodyLimitBytes = 256 * 1024,
+        LoggingLevelSwitch? controlLevelSwitch = null,
+        int queueSizeLimit = BrowserHttpSink.DefaultQueueSizeLimit)
+    {
+        ArgumentNullException.ThrowIfNull(loggerSinkConfiguration);
+        ArgumentNullException.ThrowIfNull(endpointUrl);
+        ArgumentOutOfRangeException.ThrowIfNegative(queueSizeLimit);
 
-            return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
-        }
+        var defaultedPeriod = period ?? BrowserHttpSink.DefaultPeriod;
 
-        private static void VerifyParameters(
-            LoggerSinkConfiguration loggerSinkConfiguration,
-            string endpointUrl,
-            int queueSizeLimit)
+        var browserHttpSink = new BrowserHttpSink(
+            httpClient,
+            endpointUrl,
+            eventBodyLimitBytes,
+            new ControlledLevelSwitch(controlLevelSwitch),
+            disposeHttpClient: false);
+
+        var batchingOptions = new PeriodicBatchingSinkOptions
         {
-            if (loggerSinkConfiguration == null)
-                throw new ArgumentNullException(nameof(loggerSinkConfiguration));
-            if (endpointUrl == null)
-                throw new ArgumentNullException(nameof(endpointUrl));
-            if (queueSizeLimit < 0)
-                throw new ArgumentOutOfRangeException(nameof(queueSizeLimit), "Queue size limit must be non-zero.");
-        }
+            BatchSizeLimit = batchPostingLimit,
+            Period = defaultedPeriod,
+            QueueLimit = queueSizeLimit
+        };
+
+        var sink = new PeriodicBatchingSink(browserHttpSink, batchingOptions);
+        return loggerSinkConfiguration.Sink(sink, restrictedToMinimumLevel);
     }
 }
