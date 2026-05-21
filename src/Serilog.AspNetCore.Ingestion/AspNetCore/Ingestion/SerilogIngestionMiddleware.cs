@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Http;
 using Serilog.Core;
 using Serilog.Debugging;
+using Serilog.Events;
 using Serilog.Formatting.Compact.Reader;
 
 namespace Serilog.AspNetCore.Ingestion;
@@ -59,6 +60,22 @@ class SerilogIngestionMiddleware
                 try
                 {
                     var evt = LogEventReader.ReadFromString(line);
+
+                    // TextException (from Compact.Reader) only exposes details via
+                    // ToString(); its Message returns a fixed placeholder. Replace
+                    // it with ClientSideException so structured enrichers like
+                    // ExceptionDetail can access Message and StackTrace properly.
+                    if (evt.Exception != null &&
+                        evt.Exception.GetType().Name == "TextException")
+                    {
+                        evt = new LogEvent(
+                            evt.Timestamp,
+                            evt.Level,
+                            new ClientSideException(evt.Exception.ToString()),
+                            evt.MessageTemplate,
+                            evt.Properties.Select(p => new LogEventProperty(p.Key, p.Value)));
+                    }
+
                     if (_clientLevelSwitch == null || evt.Level >= _clientLevelSwitch.MinimumLevel)
                     {
                         if (_originPropertyName != null)
